@@ -1,4 +1,5 @@
 aiohttp
 google-genai
 pydantic
+python-dotenv[cli]
 twilio
