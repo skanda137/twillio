@@ -1,0 +1,4 @@
+aiohttp
+google-genai
+pydantic
+twilio
