@@ -69,6 +69,8 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(suspect.CONFESSION, self.model.system)
         await self.call(["taxi", "paint"])
         self.assertIn(suspect.CONFESSION, self.model.system)
+        for _, excuse in suspect.CLUES.values():
+            self.assertNotIn(excuse, self.model.system)
 
 
 class CallTest(unittest.IsolatedAsyncioTestCase):
