@@ -25,23 +25,21 @@ MAX_CALLS_PER_DAY = 5
 MAX_TURNS_PER_CALL = 30
 log = logging.getLogger("suspect")
 
-BRIEFING = (
-    "Detective, here is your file. The gallery owner was robbed last night. "
-    "Your suspect is Marlow Finch, who says he was home all evening. "
-    "Clue one: his key card opened the gallery at nine forty. "
-    "Clue two: a taxi picked someone up at his flat at nine fifteen. "
-    "Clue three: there is fresh blue paint on his coat, and the gallery wall was painted yesterday. "
-    "Confront him. He is on the line now."
-)
+CASE = ("Detective, here is your file. The gallery owner was robbed last night. "
+        "Your suspect is Marlow Finch, who says he was home all evening.")
 
-# id -> (evidence the detective must put to him, what he may say once cornered on it)
+# In unlock order: id -> (evidence the detective must put to him,
+#                         what he may say once cornered on it, how the file reads it out)
 CLUES = {
     "keycard": ("Marlow's key card opened the gallery at 9:40 pm",
-                "You admit the card is yours but claim you lent it to someone."),
+                "You admit the card is yours but claim you lent it to someone.",
+                "his key card opened the gallery at nine forty"),
     "taxi": ("A taxi picked someone up at Marlow's flat at 9:15 pm",
-             "You admit you went out in that taxi but claim you only went for food."),
+             "You admit you went out in that taxi but claim you only went for food.",
+             "a taxi picked someone up at his flat at nine fifteen"),
     "paint": ("Fresh blue gallery paint is on Marlow's coat",
-              "You admit you brushed the gallery wall but claim it was earlier in the day."),
+              "You admit you brushed the gallery wall but claim it was earlier in the day.",
+              "there is fresh blue paint on his coat, and the gallery wall was painted yesterday"),
 }
 
 COVER_STORY = "You were home alone all evening watching an old film."
@@ -60,7 +58,7 @@ class Gemini:
         self.client = genai.Client(api_key=api_key)
 
     async def judge(self, speech: str) -> list[str]:
-        clues = "\n".join(f"{key}: {evidence}" for key, (evidence, _) in CLUES.items())
+        clues = "\n".join(f"{key}: {evidence}" for key, (evidence, _, _) in CLUES.items())
         response = await self.client.aio.models.generate_content(
             model=MODEL,
             contents=f"Detective said: {json.dumps(speech)}",
@@ -111,6 +109,24 @@ class Memory:
             self.db.execute("INSERT OR REPLACE INTO players VALUES (?, ?)", (player, json.dumps(caught)))
 
 
+def resume(previous: list[str]) -> list[str]:
+    """A solved case restarts; an unsolved one resumes."""
+    return [] if len(previous) == len(CLUES) else previous
+
+
+def briefing(caught: list[str]) -> str:
+    """The case, every clue already caught, and the next one only; later clues stay locked."""
+    lines = [CASE]
+    for number, key in enumerate(list(CLUES)[:len(caught) + 1], start=1):
+        lines.append(f"Clue {number}: {CLUES[key][2]}.")
+    lines.append("Confront him. He is on the line now.")
+    return " ".join(lines)
+
+
+def sergeant_line(key: str) -> str:
+    return f"Sergeant here, detective. New lead: {CLUES[key][2]}. Put it to him."
+
+
 def system_prompt(caught: list[str], returning: bool) -> str:
     solved = len(caught) == len(CLUES)
     lines = [
@@ -135,15 +151,20 @@ class Call:
     def __init__(self, send, llm, memory: Memory, player: str):
         self.send, self.llm, self.memory, self.player = send, llm, memory, player
         previous = memory.caught(player)
-        # A solved case restarts; an unsolved one resumes.
-        self.caught = [] if len(previous) == len(CLUES) else previous
+        self.caught = resume(previous)
         self.returning = bool(previous)
         self.history: list[dict] = []
         self.turns = 0
         self.unjudged: list[str] = []  # speech survives a cancelled judge
         self.reply: asyncio.Task | None = None
+        # The sergeant's next-clue line: pending until sent and followed by a prompt with no interrupt.
+        self.lead: str | None = None
+        self.lead_sent = False
 
     async def on_prompt(self, speech: str) -> None:
+        if self.lead_sent:  # the caller heard it out
+            self.lead, self.lead_sent = None, False
+            log.info("sergeant heard")
         await self.cancel_reply()
         self.turns += 1
         if self.turns > MAX_TURNS_PER_CALL:
@@ -162,10 +183,17 @@ class Call:
             drafting = group.create_task(self.draft(draft))
             found = await self.llm.judge(" ".join(self.unjudged))
             self.unjudged.clear()
-            new = [key for key in dict.fromkeys(found) if key in CLUES and key not in self.caught]
+            new = []
+            for key in list(CLUES)[len(self.caught):]:  # only the next clues, in order
+                if key not in found:
+                    break
+                new.append(key)
             if new:
                 self.caught += new
                 self.memory.save(self.player, self.caught)
+                locked = list(CLUES)[len(self.caught):]
+                self.lead, self.lead_sent = (sergeant_line(locked[0]) if locked else None), False
+                log.info("sergeant pending: %s", locked[0] if locked else None)
             log.info("judged=%s caught=%s judge_ms=%d", found, self.caught, (time.monotonic() - started) * 1000)
             if new:
                 drafting.cancel()
@@ -179,6 +207,10 @@ class Call:
                     self.history.append(said)
                 said["text"] += token
                 await self.send({"type": "text", "token": token, "last": False})
+            if self.lead:  # same talk cycle, after Marlow; never in his history
+                await self.send({"type": "text", "token": f" {self.lead}", "last": False})
+                self.lead_sent = True
+                log.info("sergeant sent: %s", self.lead)
             await self.send({"type": "text", "token": "", "last": True})
 
     async def draft(self, queue: asyncio.Queue) -> None:
@@ -194,12 +226,17 @@ class Call:
             self.history.append({"role": role, "text": text})
 
     def on_interrupt(self, heard: str) -> None:
-        """Keep only what the caller actually heard."""
+        """Keep only what the caller actually heard; repeat the sergeant's line later."""
+        log.info("interrupt utteranceUntilInterrupt=%r sergeant_sent=%s", heard, self.lead_sent)
         if self.reply:
             self.reply.cancel()
+        if self.lead_sent:
+            self.lead_sent = False
+            log.info("sergeant interrupted, will repeat")
         if self.history and self.history[-1]["role"] == "model":
+            said = self.history[-1]["text"]
             if heard:
-                self.history[-1]["text"] = heard
+                self.history[-1]["text"] = heard[:len(said)]  # heard may run on into the sergeant's line
             else:
                 self.history.pop()
 
@@ -218,6 +255,11 @@ def player_id(number: str) -> str:
     return hashlib.sha256(number.encode()).hexdigest()
 
 
+def player_of(direction: str, caller: str, callee: str) -> str:
+    """The player is the caller on inbound calls and the callee on outbound-api/outbound-dial calls."""
+    return player_id(caller if direction == "inbound" else callee)
+
+
 def create_app(llm, memory: Memory, validator: RequestValidator, host: str) -> web.Application:
     def require_signature(request: web.Request, url: str, params: dict) -> None:
         if not validator.validate(url, params, request.headers.get("X-Twilio-Signature", "")):
@@ -227,8 +269,11 @@ def create_app(llm, memory: Memory, validator: RequestValidator, host: str) -> w
     async def twiml(request: web.Request) -> web.Response:
         params = dict(await request.post())
         require_signature(request, f"https://{host}/twiml", params)
+        log.info("twiml Direction=%s", params["Direction"])
+        player = player_of(params["Direction"], params["From"], params["To"])
+        greeting = briefing(resume(memory.caught(player)))
         body = (f"<Response><Connect><ConversationRelay url={quoteattr(f'wss://{host}/ws')} "
-                f"welcomeGreeting={quoteattr(BRIEFING)} interruptible=\"any\"/></Connect></Response>")
+                f"welcomeGreeting={quoteattr(greeting)} interruptible=\"any\"/></Connect></Response>")
         return web.Response(text=body, content_type="text/xml")
 
     async def relay(request: web.Request) -> web.WebSocketResponse:
@@ -242,9 +287,8 @@ def create_app(llm, memory: Memory, validator: RequestValidator, host: str) -> w
             data = json.loads(message.data)
             kind = data["type"]
             if kind == "setup":
-                # On outbound calls the player is the callee.
-                number = data["from"] if data["direction"] == "inbound" else data["to"]
-                player = player_id(number)
+                log.info("setup direction=%s", data["direction"])
+                player = player_of(data["direction"], data["from"], data["to"])
                 if not memory.register_call(player):
                     await socket.send_json({"type": "end"})
                     continue
