@@ -88,6 +88,48 @@ class CallTest(unittest.IsolatedAsyncioTestCase):
         await call.reply
         self.assertEqual(call.caught, ["keycard"])
 
+    async def test_new_clue_discards_held_draft(self):
+        model, sent = DraftModel(judge_delay=0.05), []
+        call = suspect.Call(collect(sent), model, suspect.Memory(":memory:"), "p")
+        with self.assertLogs("suspect", "INFO") as logs:
+            await call.on_prompt("keycard")
+            await call.reply
+        self.assertEqual(model.drafts, 2)
+        self.assertEqual("".join(m["token"] for m in sent), "draft2 done.")
+        self.assertEqual(call.history[-1], {"role": "model", "text": "draft2 done."})
+        self.assertTrue(any("reply restarted" in line for line in logs.output))
+
+    async def test_interrupt_while_draft_held_sends_nothing(self):
+        sent = []
+        call = suspect.Call(collect(sent), DraftModel(judge_delay=0.05), suspect.Memory(":memory:"), "p")
+        await call.on_prompt("hello")
+        await asyncio.sleep(0.03)  # draft finished and held, judge still running
+        call.on_interrupt("")
+        await asyncio.wait([call.reply])
+        self.assertTrue(call.reply.cancelled())
+        self.assertEqual(sent, [])
+        self.assertEqual(call.history, [{"role": "user", "text": "hello"}])
+
+
+class DraftModel(FakeModel):
+    """Numbers each draft so tests can tell a discarded draft from the one sent."""
+
+    def __init__(self, judge_delay=0.0):
+        super().__init__(judge_delay)
+        self.drafts = 0
+
+    async def perform(self, system, history):
+        self.drafts += 1
+        for token in (f"draft{self.drafts} ", "done."):
+            yield token
+            await asyncio.sleep(0.001)
+
+
+def collect(sent):
+    async def send(message):
+        sent.append(message)
+    return send
+
 
 if __name__ == "__main__":
     unittest.main()

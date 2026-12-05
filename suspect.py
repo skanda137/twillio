@@ -151,24 +151,39 @@ class Call:
         self.reply.add_done_callback(self.report)
 
     async def respond(self, speech: str) -> None:
+        """Judge and draft a reply at once; hold the draft until the judge rules, redraft on a new clue."""
         started = time.monotonic()
         self.add("user", speech)
         self.unjudged.append(speech)
-        found = await self.llm.judge(" ".join(self.unjudged))
-        self.unjudged.clear()
-        new = [key for key in dict.fromkeys(found) if key in CLUES and key not in self.caught]
-        if new:
-            self.caught += new
-            self.memory.save(self.player, self.caught)
-        log.info("judged=%s caught=%s judge_ms=%d", found, self.caught, (time.monotonic() - started) * 1000)
-        said = {"role": "model", "text": ""}
+        async with asyncio.TaskGroup() as group:  # cancelling the reply cancels both
+            draft: asyncio.Queue = asyncio.Queue()
+            drafting = group.create_task(self.draft(draft))
+            found = await self.llm.judge(" ".join(self.unjudged))
+            self.unjudged.clear()
+            new = [key for key in dict.fromkeys(found) if key in CLUES and key not in self.caught]
+            if new:
+                self.caught += new
+                self.memory.save(self.player, self.caught)
+            log.info("judged=%s caught=%s judge_ms=%d", found, self.caught, (time.monotonic() - started) * 1000)
+            if new:
+                drafting.cancel()
+                log.info("reply restarted for %s", new)
+                draft = asyncio.Queue()
+                group.create_task(self.draft(draft))
+            said = {"role": "model", "text": ""}
+            while (token := await draft.get()) is not None:
+                if not said["text"]:
+                    log.info("first_token_ms=%d", (time.monotonic() - started) * 1000)
+                    self.history.append(said)
+                said["text"] += token
+                await self.send({"type": "text", "token": token, "last": False})
+            await self.send({"type": "text", "token": "", "last": True})
+
+    async def draft(self, queue: asyncio.Queue) -> None:
+        """Stream a reply for the current evidence into queue; None marks the end."""
         async for token in self.llm.perform(system_prompt(self.caught, self.returning), list(self.history)):
-            if not said["text"]:
-                log.info("first_token_ms=%d", (time.monotonic() - started) * 1000)
-                self.history.append(said)
-            said["text"] += token
-            await self.send({"type": "text", "token": token, "last": False})
-        await self.send({"type": "text", "token": "", "last": True})
+            await queue.put(token)
+        await queue.put(None)
 
     def add(self, role: str, text: str) -> None:
         if self.history and self.history[-1]["role"] == role:
