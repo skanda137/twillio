@@ -71,6 +71,7 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn(suspect.CONFESSION, self.model.system)
         for _, excuse in suspect.CLUES.values():
             self.assertNotIn(excuse, self.model.system)
+        self.assertNotIn(suspect.COVER_STORY, self.model.system)
 
 
 class CallTest(unittest.IsolatedAsyncioTestCase):
