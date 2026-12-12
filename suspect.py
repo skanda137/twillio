@@ -23,6 +23,7 @@ DB_PATH = "suspect.db"
 PORT = 8080
 MAX_CALLS_PER_DAY = 5
 MAX_TURNS_PER_CALL = 30
+UNSPOKEN = str.maketrans("", "", "*_#`~")  # markdown symbols TTS would read aloud
 log = logging.getLogger("suspect")
 
 CASE = ("Detective, here is your file. The gallery owner was robbed last night. "
@@ -202,6 +203,9 @@ class Call:
                 group.create_task(self.draft(draft))
             said = {"role": "model", "text": ""}
             while (token := await draft.get()) is not None:
+                token = token.translate(UNSPOKEN)
+                if not token:
+                    continue
                 if not said["text"]:
                     log.info("first_token_ms=%d", (time.monotonic() - started) * 1000)
                     self.history.append(said)

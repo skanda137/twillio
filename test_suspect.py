@@ -130,6 +130,23 @@ class CallTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(call.history, [{"role": "user", "text": "hello"}])
 
 
+class SymbolModel(FakeModel):
+    async def perform(self, system, history):
+        for token in ("No, more like ", "*aaa", "gh*", "**", " fine."):
+            yield token
+
+
+class SpokenTextTest(unittest.IsolatedAsyncioTestCase):
+    async def test_markdown_symbols_never_reach_twilio_or_history(self):
+        sent = []
+        call = suspect.Call(collect(sent), SymbolModel(), suspect.Memory(":memory:"), "p")
+        await call.on_prompt("hello")
+        await call.reply
+        self.assertEqual(spoken(sent), "No, more like aaagh fine.")
+        self.assertTrue(all(m["token"] for m in sent[:-1]))  # symbol-only tokens are dropped, not sent empty
+        self.assertEqual(call.history[-1], {"role": "model", "text": spoken(sent)})
+
+
 class StagedCluesTest(unittest.IsolatedAsyncioTestCase):
     def call(self, sent, caught=()):
         memory = suspect.Memory(":memory:")
