@@ -8,6 +8,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import sqlite3
 import time
 from xml.sax.saxutils import quoteattr
@@ -166,7 +167,7 @@ class Call:
         if self.lead_sent:  # the caller heard it out
             self.lead, self.lead_sent = None, False
             log.info("sergeant heard")
-        await self.cancel_reply()
+        await self.cancel_reply("new prompt")
         self.turns += 1
         if self.turns > MAX_TURNS_PER_CALL:
             await self.send({"type": "end"})
@@ -182,7 +183,11 @@ class Call:
         async with asyncio.TaskGroup() as group:  # cancelling the reply cancels both
             draft: asyncio.Queue = asyncio.Queue()
             drafting = group.create_task(self.draft(draft))
-            found = await self.llm.judge(" ".join(self.unjudged))
+            try:
+                found = await self.llm.judge(" ".join(self.unjudged))
+            except Exception as error:
+                log.error("model call failed: judge (%s)", type(error).__name__)
+                raise
             self.unjudged.clear()
             new = []
             for key in list(CLUES)[len(self.caught):]:  # only the next clues, in order
@@ -219,8 +224,12 @@ class Call:
 
     async def draft(self, queue: asyncio.Queue) -> None:
         """Stream a reply for the current evidence into queue; None marks the end."""
-        async for token in self.llm.perform(system_prompt(self.caught, self.returning), list(self.history)):
-            await queue.put(token)
+        try:
+            async for token in self.llm.perform(system_prompt(self.caught, self.returning), list(self.history)):
+                await queue.put(token)
+        except Exception as error:
+            log.error("model call failed: reply (%s)", type(error).__name__)
+            raise
         await queue.put(None)
 
     def add(self, role: str, text: str) -> None:
@@ -231,8 +240,10 @@ class Call:
 
     def on_interrupt(self, heard: str) -> None:
         """Keep only what the caller actually heard; repeat the sergeant's line later."""
-        log.info("interrupt utteranceUntilInterrupt=%r sergeant_sent=%s", heard, self.lead_sent)
+        log.info("interrupt utteranceUntilInterrupt=%r sergeant_sent=%s", loggable(heard), self.lead_sent)
         if self.reply:
+            if not self.reply.done():
+                log.info("reply cancelled by interrupt")
             self.reply.cancel()
         if self.lead_sent:
             self.lead_sent = False
@@ -244,8 +255,9 @@ class Call:
             else:
                 self.history.pop()
 
-    async def cancel_reply(self) -> None:
+    async def cancel_reply(self, reason: str) -> None:
         if self.reply and not self.reply.done():
+            log.info("reply cancelled by %s", reason)
             self.reply.cancel()
             await asyncio.wait([self.reply])
 
@@ -253,6 +265,11 @@ class Call:
     def report(task: asyncio.Task) -> None:
         if not task.cancelled() and task.exception():
             log.error("reply failed", exc_info=task.exception())
+
+
+def loggable(speech: str) -> str:
+    """Hide runs of 5+ digits, spaced or punctuated, so no spoken phone number reaches the log."""
+    return re.sub(r"\d(?:[\s().-]*\d){4,}", "#", speech)
 
 
 def player_id(number: str) -> str:
@@ -300,6 +317,7 @@ def create_app(llm, memory: Memory, validator: RequestValidator, host: str) -> w
             elif call is None:
                 continue
             elif kind == "prompt":
+                log.info("prompt last=%s voicePrompt=%r", data["last"], loggable(data["voicePrompt"]))
                 heard += data["voicePrompt"]
                 if data["last"]:
                     await call.on_prompt(heard)
@@ -309,7 +327,7 @@ def create_app(llm, memory: Memory, validator: RequestValidator, host: str) -> w
             elif kind == "error":
                 log.error("relay error: %s", data["description"])
         if call:
-            await call.cancel_reply()
+            await call.cancel_reply("hangup")
         return socket
 
     app = web.Application()
