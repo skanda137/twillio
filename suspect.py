@@ -27,8 +27,15 @@ MAX_TURNS_PER_CALL = 30
 UNSPOKEN = str.maketrans("", "", "*_#`~")  # markdown symbols TTS would read aloud
 log = logging.getLogger("suspect")
 
-CASE = ("Detective, here is your file. The gallery owner was robbed last night. "
-        "Your suspect is Marlow Finch, who says he was home all evening.")
+NUDGE_AFTER = 3  # turns without a new clue before the sergeant repeats the lead
+# Marlow is the session voice; the sergeant speaks replies tagged with his language.
+MARLOW_TTS = ("Google", "en-US-Chirp3-HD-Fenrir")
+SERGEANT_LANG, SERGEANT_TTS = "en-GB", ("Google", "en-GB-Chirp3-HD-Orus")
+
+GREETING = ("Hello? Who is this? Oh. A detective. Look, I've already told your lot, "
+            "I was home all night watching an old film. Ask whatever you like.")
+GREETING_AGAIN = "You again, detective? I've told you everything. I was home all night."
+BAD_LINE = "Sorry, you're breaking up, detective. Say that again?"  # spoken when a model call fails
 
 # In unlock order: id -> (evidence the detective must put to him,
 #                         what he may say once cornered on it, how the file reads it out)
@@ -116,17 +123,29 @@ def resume(previous: list[str]) -> list[str]:
     return [] if len(previous) == len(CLUES) else previous
 
 
-def briefing(caught: list[str]) -> str:
-    """The case, every clue already caught, and the next one only; later clues stay locked."""
-    lines = [CASE]
-    for number, key in enumerate(list(CLUES)[:len(caught) + 1], start=1):
-        lines.append(f"Clue {number}: {CLUES[key][2]}.")
-    lines.append("Confront him. He is on the line now.")
-    return " ".join(lines)
+def greeting(returning: bool) -> str:
+    """Marlow picks up. No clue is spoken here; the sergeant gives leads one at a time."""
+    return GREETING_AGAIN if returning else GREETING
 
 
-def sergeant_line(key: str) -> str:
-    return f"Sergeant here, detective. New lead: {CLUES[key][2]}. Put it to him."
+def lead_line(caught: list[str], first: bool) -> str:
+    """The sergeant's next lead: only the next clue in order, so later clues stay locked."""
+    key, total = list(CLUES)[len(caught)], len(CLUES)
+    if not first:
+        opening = "Sergeant Hale. Good work, he's rattled."
+    elif caught:
+        opening = f"Detective, Sergeant Hale. He's cracked on {len(caught)} of {total} so far."
+    else:
+        opening = f"Detective, Sergeant Hale. He's lying, and {total} lies stand between you and a confession."
+    return f"{opening} Lead {len(caught) + 1} of {total}: {CLUES[key][2]}. Put it to him."
+
+
+def nudge_line(caught: list[str]) -> str:
+    return f"Sergeant Hale. He's dodging you. Put it to him plainly: {CLUES[list(CLUES)[len(caught)]][2]}."
+
+
+def closing_line(questions: int) -> str:
+    return f"Sergeant Hale. That's a full confession. Case closed in {questions} questions, detective."
 
 
 def system_prompt(caught: list[str], returning: bool) -> str:
@@ -159,9 +178,10 @@ class Call:
         self.turns = 0
         self.unjudged: list[str] = []  # speech survives a cancelled judge
         self.reply: asyncio.Task | None = None
-        # The sergeant's next-clue line: pending until sent and followed by a prompt with no interrupt.
-        self.lead: str | None = None
+        # The sergeant's line: pending until sent and followed by a prompt with no interrupt.
+        self.lead: str | None = lead_line(self.caught, first=True)
         self.lead_sent = False
+        self.stalled = 0  # judged turns since the last new clue, once the lead was heard
 
     async def on_prompt(self, speech: str) -> None:
         if self.lead_sent:  # the caller heard it out
@@ -176,10 +196,18 @@ class Call:
         self.reply.add_done_callback(self.report)
 
     async def respond(self, speech: str) -> None:
-        """Judge and draft a reply at once; hold the draft until the judge rules, redraft on a new clue."""
-        started = time.monotonic()
+        """One turn. A failed model call is logged and answered in character, so the caller never hears silence."""
         self.add("user", speech)
         self.unjudged.append(speech)
+        try:
+            await self.play_turn()
+        except Exception:
+            log.error("turn failed, asked caller to repeat", exc_info=True)
+            await self.send({"type": "text", "token": BAD_LINE, "last": True})
+
+    async def play_turn(self) -> None:
+        """Judge and draft a reply at once; hold the draft until the judge rules, redraft on a new clue."""
+        started = time.monotonic()
         async with asyncio.TaskGroup() as group:  # cancelling the reply cancels both
             draft: asyncio.Queue = asyncio.Queue()
             drafting = group.create_task(self.draft(draft))
@@ -194,12 +222,19 @@ class Call:
                 if key not in found:
                     break
                 new.append(key)
+            solved = len(self.caught) + len(new) == len(CLUES)
             if new:
                 self.caught += new
                 self.memory.save(self.player, self.caught)
-                locked = list(CLUES)[len(self.caught):]
-                self.lead, self.lead_sent = (sergeant_line(locked[0]) if locked else None), False
-                log.info("sergeant pending: %s", locked[0] if locked else None)
+                self.stalled = 0
+                self.lead = closing_line(self.turns) if solved else lead_line(self.caught, first=False)
+                self.lead_sent = False
+                log.info("sergeant pending: %s", "closing" if solved else list(CLUES)[len(self.caught)])
+            elif self.lead is None and not solved:
+                self.stalled += 1
+                if self.stalled >= NUDGE_AFTER:
+                    self.stalled, self.lead, self.lead_sent = 0, nudge_line(self.caught), False
+                    log.info("sergeant pending: nudge %s", list(CLUES)[len(self.caught)])
             log.info("judged=%s caught=%s judge_ms=%d", found, self.caught, (time.monotonic() - started) * 1000)
             if new:
                 drafting.cancel()
@@ -216,11 +251,11 @@ class Call:
                     self.history.append(said)
                 said["text"] += token
                 await self.send({"type": "text", "token": token, "last": False})
-            if self.lead:  # same talk cycle, after Marlow; never in his history
-                await self.send({"type": "text", "token": f" {self.lead}", "last": False})
+            await self.send({"type": "text", "token": "", "last": True})
+            if self.lead:  # its own reply after Marlow's, in the sergeant's voice; never in Marlow's history
+                await self.send({"type": "text", "token": self.lead, "last": True, "lang": SERGEANT_LANG})
                 self.lead_sent = True
                 log.info("sergeant sent: %s", self.lead)
-            await self.send({"type": "text", "token": "", "last": True})
 
     async def draft(self, queue: asyncio.Queue) -> None:
         """Stream a reply for the current evidence into queue; None marks the end."""
@@ -245,13 +280,16 @@ class Call:
             if not self.reply.done():
                 log.info("reply cancelled by interrupt")
             self.reply.cancel()
-        if self.lead_sent:
-            self.lead_sent = False
+        sergeant_queued, self.lead_sent = self.lead_sent, False
+        if sergeant_queued:
             log.info("sergeant interrupted, will repeat")
         if self.history and self.history[-1]["role"] == "model":
             said = self.history[-1]["text"]
-            if heard:
-                self.history[-1]["text"] = heard[:len(said)]  # heard may run on into the sergeant's line
+            if sergeant_queued:  # heard may be the sergeant's reply: trim Marlow only on a prefix of his words
+                if heard and said.startswith(heard):
+                    self.history[-1]["text"] = heard
+            elif heard:
+                self.history[-1]["text"] = heard
             else:
                 self.history.pop()
 
@@ -292,9 +330,11 @@ def create_app(llm, memory: Memory, validator: RequestValidator, host: str) -> w
         require_signature(request, f"https://{host}/twiml", params)
         log.info("twiml Direction=%s", params["Direction"])
         player = player_of(params["Direction"], params["From"], params["To"])
-        greeting = briefing(resume(memory.caught(player)))
         body = (f"<Response><Connect><ConversationRelay url={quoteattr(f'wss://{host}/ws')} "
-                f"welcomeGreeting={quoteattr(greeting)} interruptible=\"any\"/></Connect></Response>")
+                f"welcomeGreeting={quoteattr(greeting(bool(memory.caught(player))))} interruptible=\"any\" "
+                f"ttsProvider=\"{MARLOW_TTS[0]}\" voice=\"{MARLOW_TTS[1]}\">"
+                f"<Language code=\"{SERGEANT_LANG}\" ttsProvider=\"{SERGEANT_TTS[0]}\" voice=\"{SERGEANT_TTS[1]}\"/>"
+                f"</ConversationRelay></Connect></Response>")
         return web.Response(text=body, content_type="text/xml")
 
     async def relay(request: web.Request) -> web.WebSocketResponse:

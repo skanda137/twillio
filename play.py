@@ -7,7 +7,10 @@ import suspect
 
 
 async def show(message: dict) -> None:
-    print(message["token"], end="\n" if message["last"] else "", flush=True)
+    if "lang" in message:  # the sergeant's reply
+        print(f"\nSergeant: {message['token']}", flush=True)
+    else:
+        print(message["token"], end="\n" if message["last"] else "", flush=True)
 
 
 async def main() -> None:
@@ -15,10 +18,13 @@ async def main() -> None:
     logging.getLogger("suspect").setLevel(logging.INFO)
     call = suspect.Call(show, suspect.Gemini(os.environ["GEMINI_API_KEY"]),
                         suspect.Memory(":memory:"), "text-player")
-    print(suspect.briefing(call.caught))
-    while len(call.caught) < len(suspect.CLUES) and call.turns < suspect.MAX_TURNS_PER_CALL:
+    print(f"Marlow: {suspect.greeting(call.returning)}")
+    while call.turns < suspect.MAX_TURNS_PER_CALL:
         await call.on_prompt(input("\nYou: "))
+        print("Marlow: ", end="", flush=True)
         await call.reply
+        if len(call.caught) == len(suspect.CLUES):
+            break
 
 
 if __name__ == "__main__":

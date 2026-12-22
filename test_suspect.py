@@ -47,36 +47,34 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
         await socket.send_json({"type": "setup", "direction": "outbound-api", "from": "+1", "to": "+2"})
         for speech in speeches:
             await socket.send_json({"type": "prompt", "voicePrompt": speech, "last": True})
-            while not (await socket.receive_json(timeout=2))["last"]:
-                pass
+            while not is_marlow_end(await socket.receive_json(timeout=2)):
+                pass  # the sergeant's reply, if any, follows Marlow's and is skipped here
         await socket.close()
 
     async def test_unsigned_request_is_rejected(self):
         response = await self.client.post("/twiml", data={})
         self.assertEqual(response.status, 403)
 
-    async def twiml_greeting(self, params):
+    async def twiml_relay(self, params):
         response = await self.client.post("/twiml", data=params,
                                           headers=self.signed("https://host/twiml", params))
         self.assertEqual(response.status, 200)
-        return parseString(await response.text()).getElementsByTagName("ConversationRelay")[0] \
-            .getAttribute("welcomeGreeting")
+        return parseString(await response.text()).getElementsByTagName("ConversationRelay")[0]
 
-    async def test_signed_request_returns_valid_twiml(self):
-        greeting = await self.twiml_greeting({"CallSid": "x", "Direction": "inbound", "From": "+1", "To": "+2"})
-        self.assertEqual(greeting, suspect.briefing([]))
+    async def test_signed_request_returns_two_voices_and_marlow_answering(self):
+        relay = await self.twiml_relay({"CallSid": "x", "Direction": "inbound", "From": "+1", "To": "+2"})
+        self.assertEqual(relay.getAttribute("welcomeGreeting"), suspect.GREETING)
+        self.assertEqual((relay.getAttribute("ttsProvider"), relay.getAttribute("voice")), suspect.MARLOW_TTS)
+        language = relay.getElementsByTagName("Language")[0]
+        self.assertEqual(language.getAttribute("code"), suspect.SERGEANT_LANG)
+        self.assertEqual((language.getAttribute("ttsProvider"), language.getAttribute("voice")), suspect.SERGEANT_TTS)
 
-    async def test_returning_callers_greeting_matches_progress(self):
+    async def test_returning_caller_is_recognised(self):
         self.memory.save(suspect.player_id("+2"), ["keycard"])  # outbound: the callee is the player
-        greeting = await self.twiml_greeting({"Direction": "outbound-api", "From": "+1", "To": "+2"})
-        self.assertEqual(greeting, suspect.briefing(["keycard"]))
-        self.assertIn(told("taxi"), greeting)
-        self.assertNotIn(told("paint"), greeting)
-        inbound = await self.twiml_greeting({"Direction": "inbound", "From": "+1", "To": "+2"})
-        self.assertEqual(inbound, suspect.briefing([]))  # inbound: the caller +1 has no progress
-        self.memory.save(suspect.player_id("+2"), list(suspect.CLUES))
-        solved = await self.twiml_greeting({"Direction": "outbound-api", "From": "+1", "To": "+2"})
-        self.assertEqual(solved, suspect.briefing([]))  # a solved case restarts
+        relay = await self.twiml_relay({"Direction": "outbound-api", "From": "+1", "To": "+2"})
+        self.assertEqual(relay.getAttribute("welcomeGreeting"), suspect.GREETING_AGAIN)
+        relay = await self.twiml_relay({"Direction": "inbound", "From": "+1", "To": "+2"})
+        self.assertEqual(relay.getAttribute("welcomeGreeting"), suspect.GREETING)  # inbound: the caller +1 is new
 
     async def test_progress_survives_calls_and_unlocks_confession(self):
         player = suspect.player_id("+2")  # outbound: the callee is the player
@@ -114,7 +112,8 @@ class CallTest(unittest.IsolatedAsyncioTestCase):
             await call.on_prompt("keycard")
             await call.reply
         self.assertEqual(model.drafts, 2)
-        self.assertEqual(spoken(sent), "draft2 done. " + suspect.sergeant_line("taxi"))
+        self.assertEqual(marlow_said(sent), "draft2 done.")
+        self.assertEqual(sergeant_said(sent), [suspect.lead_line(["keycard"], first=False)])
         self.assertEqual(call.history[-1], {"role": "model", "text": "draft2 done."})
         self.assertTrue(any("reply restarted" in line for line in logs.output))
 
@@ -142,9 +141,10 @@ class SpokenTextTest(unittest.IsolatedAsyncioTestCase):
         call = suspect.Call(collect(sent), SymbolModel(), suspect.Memory(":memory:"), "p")
         await call.on_prompt("hello")
         await call.reply
-        self.assertEqual(spoken(sent), "No, more like aaagh fine.")
-        self.assertTrue(all(m["token"] for m in sent[:-1]))  # symbol-only tokens are dropped, not sent empty
-        self.assertEqual(call.history[-1], {"role": "model", "text": spoken(sent)})
+        self.assertEqual(marlow_said(sent), "No, more like aaagh fine.")
+        marlow = [m for m in sent if "lang" not in m]
+        self.assertTrue(all(m["token"] for m in marlow[:-1]))  # symbol-only tokens are dropped, not sent empty
+        self.assertEqual(call.history[-1], {"role": "model", "text": marlow_said(sent)})
 
 
 class StagedCluesTest(unittest.IsolatedAsyncioTestCase):
@@ -167,64 +167,133 @@ class StagedCluesTest(unittest.IsolatedAsyncioTestCase):
         await self.turn(call, "taxi and paint")
         self.assertEqual(call.caught, ["keycard", "taxi", "paint"])
 
-    def test_greeting_never_contains_locked_clues(self):
+    def test_no_line_ever_reveals_a_locked_clue(self):
         keys = list(suspect.CLUES)
+        for line in (suspect.GREETING, suspect.GREETING_AGAIN):
+            for key in keys:
+                self.assertNotIn(told(key), line)
         for done in range(len(keys)):
-            greeting = suspect.briefing(keys[:done])
-            for key in keys[:done + 1]:
-                self.assertIn(told(key), greeting)
-            for key in keys[done + 1:]:
-                self.assertNotIn(told(key), greeting)
+            for line in (suspect.lead_line(keys[:done], first=True), suspect.lead_line(keys[:done], first=False),
+                         suspect.nudge_line(keys[:done])):
+                self.assertIn(told(keys[done]), line)
+                for key in keys[:done] + keys[done + 1:]:
+                    self.assertNotIn(told(key), line)
 
-    async def test_sergeant_line_sent_once_on_unlock(self):
+    async def test_first_lead_follows_marlows_first_reply_in_the_sergeants_voice(self):
         sent = []
         call = self.call(sent)
-        await self.turn(call, "keycard")
-        self.assertEqual(spoken(sent).count(suspect.sergeant_line("taxi")), 1)
-        self.assertTrue(spoken(sent).endswith(suspect.sergeant_line("taxi")))  # after Marlow's reply
+        await self.turn(call, "hello")
+        self.assertEqual(sent[-2], {"type": "text", "token": "", "last": True})  # Marlow's reply ends first
+        self.assertEqual(sent[-1], {"type": "text", "token": suspect.lead_line([], first=True), "last": True,
+                                    "lang": suspect.SERGEANT_LANG})
         self.assertNotIn("Sergeant", " ".join(turn["text"] for turn in call.history))
+
+    async def test_returning_players_first_lead_recaps_progress(self):
+        sent = []
+        call = self.call(sent, caught=["keycard"])
+        await self.turn(call, "hello")
+        self.assertEqual(sergeant_said(sent), [suspect.lead_line(["keycard"], first=True)])
+        self.assertIn("1 of 3", sergeant_said(sent)[0])
+
+    async def test_unlock_sends_next_lead_once(self):
+        sent = []
+        call = self.call(sent)
+        await self.turn(call, "hello")
+        sent.clear()
+        await self.turn(call, "keycard")
+        self.assertEqual(sergeant_said(sent), [suspect.lead_line(["keycard"], first=False)])
         sent.clear()
         await self.turn(call, "hello")
-        self.assertNotIn("Sergeant", spoken(sent))
+        self.assertEqual(sergeant_said(sent), [])
 
-    async def test_sergeant_line_resent_after_interrupt(self):
+    async def test_lead_resent_after_interrupt_during_sergeant(self):
         sent = []
         call = self.call(sent)
         await self.turn(call, "keycard")
-        call.on_interrupt("I was home. Sergeant here")  # heard ran on into the sergeant's line
-        self.assertEqual(call.history[-1], {"role": "model", "text": "I was home."})
+        call.on_interrupt("Sergeant Hale. Good")  # cut off during the sergeant's reply
+        self.assertEqual(call.history[-1], {"role": "model", "text": "I was home."})  # Marlow was heard in full
         sent.clear()
         await self.turn(call, "hello")
-        self.assertEqual(spoken(sent).count(suspect.sergeant_line("taxi")), 1)
+        self.assertEqual(sergeant_said(sent), [suspect.lead_line(["keycard"], first=False)])
         sent.clear()
         await self.turn(call, "and again")
-        self.assertNotIn("Sergeant", spoken(sent))
+        self.assertEqual(sergeant_said(sent), [])
 
-    async def test_sergeant_line_sent_after_turn_cancelled_before_it(self):
+    async def test_interrupt_of_marlow_with_sergeant_queued_trims_marlow(self):
+        sent = []
+        call = self.call(sent)
+        await self.turn(call, "hello")
+        call.on_interrupt("I was")
+        self.assertEqual(call.history[-1], {"role": "model", "text": "I was"})
+
+    async def test_lead_sent_after_turn_cancelled_before_it(self):
         sent = []
         call = self.call(sent)
         await call.on_prompt("keycard")
         await asyncio.sleep(0.005)  # Marlow mid-reply, sergeant line not yet sent
         call.on_interrupt("I")
         await asyncio.wait([call.reply])
-        self.assertNotIn("Sergeant", spoken(sent))
+        self.assertEqual(sergeant_said(sent), [])
         await self.turn(call, "hello")
-        self.assertEqual(spoken(sent).count(suspect.sergeant_line("taxi")), 1)
+        self.assertEqual(sergeant_said(sent), [suspect.lead_line(["keycard"], first=False)])
 
-    async def test_no_sergeant_line_on_final_clue(self):
+    async def test_sergeant_nudges_after_stalled_turns(self):
+        sent = []
+        call = self.call(sent)
+        await self.turn(call, "hello")  # first lead sent
+        for _ in range(suspect.NUDGE_AFTER - 1):
+            await self.turn(call, "where were you")
+        self.assertEqual(sergeant_said(sent), [suspect.lead_line([], first=True)])
+        await self.turn(call, "where were you")
+        self.assertEqual(sergeant_said(sent)[-1], suspect.nudge_line([]))
+
+    async def test_final_clue_closes_the_case_with_a_score(self):
         sent = []
         call = self.call(sent, caught=["keycard", "taxi"])
+        await self.turn(call, "hello")
         await self.turn(call, "paint")
         self.assertEqual(call.caught, list(suspect.CLUES))
-        self.assertNotIn("Sergeant", spoken(sent))
+        self.assertEqual(sergeant_said(sent)[-1], suspect.closing_line(2))
+        self.assertIn("Case closed in 2 questions", sergeant_said(sent)[-1])
+
+    async def test_model_failure_is_answered_and_speech_kept(self):
+        sent = []
+        call = suspect.Call(collect(sent), FlakyModel(), suspect.Memory(":memory:"), "p")
+        with self.assertLogs("suspect", "ERROR"):
+            await self.turn(call, "keycard")
+        self.assertEqual(sent, [{"type": "text", "token": suspect.BAD_LINE, "last": True}])
+        await self.turn(call, "did you hear me")
+        self.assertEqual(call.caught, ["keycard"])  # the unheard clue was judged on the next turn
+
+
+class FlakyModel(FakeModel):
+    """The judge fails once, like a 503 under load."""
+
+    def __init__(self):
+        super().__init__()
+        self.failed = False
+
+    async def judge(self, speech):
+        if not self.failed:
+            self.failed = True
+            raise RuntimeError("503 high demand")
+        return await super().judge(speech)
 
 
 def told(key):
     return suspect.CLUES[key][2]
 
 
-def spoken(sent):
-    return "".join(message["token"] for message in sent if message["type"] == "text")
+def marlow_said(sent):
+    return "".join(m["token"] for m in sent if m["type"] == "text" and "lang" not in m)
+
+
+def sergeant_said(sent):
+    return [m["token"] for m in sent if "lang" in m]
+
+
+def is_marlow_end(message):
+    return message["type"] == "text" and message["last"] and "lang" not in message
 
 
 class DraftModel(FakeModel):
