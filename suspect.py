@@ -19,7 +19,8 @@ from google.genai import types
 from pydantic import BaseModel
 from twilio.request_validator import RequestValidator
 
-MODEL = "gemini-3.5-flash-lite"
+MODEL = "gemini-3.1-flash-lite"
+MODEL_TIMEOUT_S = 3  # cap on the judge call and on the wait for a reply's first token
 DB_PATH = "suspect.db"
 PORT = 8080
 MAX_CALLS_PER_DAY = 5
@@ -212,7 +213,8 @@ class Call:
             draft: asyncio.Queue = asyncio.Queue()
             drafting = group.create_task(self.draft(draft))
             try:
-                found = await self.llm.judge(" ".join(self.unjudged))
+                async with asyncio.timeout(MODEL_TIMEOUT_S):
+                    found = await self.llm.judge(" ".join(self.unjudged))
             except Exception as error:
                 log.error("model call failed: judge (%s)", type(error).__name__)
                 raise
@@ -258,10 +260,15 @@ class Call:
                 log.info("sergeant sent: %s", self.lead)
 
     async def draft(self, queue: asyncio.Queue) -> None:
-        """Stream a reply for the current evidence into queue; None marks the end."""
+        """Stream a reply for the current evidence into queue; None marks the end. Only the wait for
+        the first token is capped, so a long reply is never cut off mid-sentence."""
+        tokens = aiter(self.llm.perform(system_prompt(self.caught, self.returning), list(self.history)))
         try:
-            async for token in self.llm.perform(system_prompt(self.caught, self.returning), list(self.history)):
+            async with asyncio.timeout(MODEL_TIMEOUT_S):
+                token = await anext(tokens, None)
+            while token is not None:
                 await queue.put(token)
+                token = await anext(tokens, None)
         except Exception as error:
             log.error("model call failed: reply (%s)", type(error).__name__)
             raise

@@ -1,6 +1,7 @@
 """Offline tests with a fake model. Needs no keys. Run: python -m unittest -v"""
 import asyncio
 import unittest
+from unittest import mock
 from xml.dom.minidom import parseString
 
 from aiohttp.test_utils import TestClient, TestServer
@@ -264,6 +265,30 @@ class StagedCluesTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sent, [{"type": "text", "token": suspect.BAD_LINE, "last": True}])
         await self.turn(call, "did you hear me")
         self.assertEqual(call.caught, ["keycard"])  # the unheard clue was judged on the next turn
+
+    async def test_slow_model_times_out_like_a_failure_and_speech_kept(self):
+        sent = []
+        call = suspect.Call(collect(sent), SlowModel(), suspect.Memory(":memory:"), "p")
+        with mock.patch.object(suspect, "MODEL_TIMEOUT_S", 0.05), self.assertLogs("suspect", "ERROR") as logs:
+            await self.turn(call, "keycard")
+        self.assertIn("model call failed: judge (TimeoutError)", logs.output[0])
+        self.assertEqual(sent, [{"type": "text", "token": suspect.BAD_LINE, "last": True}])
+        await self.turn(call, "did you hear me")
+        self.assertEqual(call.caught, ["keycard"])  # the unheard clue was judged on the next turn
+
+
+class SlowModel(FakeModel):
+    """The judge hangs once, past the timeout."""
+
+    def __init__(self):
+        super().__init__()
+        self.hung = False
+
+    async def judge(self, speech):
+        if not self.hung:
+            self.hung = True
+            await asyncio.sleep(10)
+        return await super().judge(speech)
 
 
 class FlakyModel(FakeModel):
