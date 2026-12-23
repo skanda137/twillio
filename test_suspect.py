@@ -276,6 +276,49 @@ class StagedCluesTest(unittest.IsolatedAsyncioTestCase):
         await self.turn(call, "did you hear me")
         self.assertEqual(call.caught, ["keycard"])  # the unheard clue was judged on the next turn
 
+    async def test_slow_first_token_times_out_like_a_failure_and_speech_kept(self):
+        sent, model = [], SlowFirstTokenModel()
+        call = suspect.Call(collect(sent), model, suspect.Memory(":memory:"), "p")
+        with mock.patch.object(suspect, "MODEL_TIMEOUT_S", 0.05), self.assertLogs("suspect", "ERROR") as logs:
+            await self.turn(call, "where were you")
+        self.assertIn("model call failed: reply (TimeoutError)", logs.output[0])
+        self.assertEqual(sent, [{"type": "text", "token": suspect.BAD_LINE, "last": True}])
+        await self.turn(call, "hello")
+        self.assertEqual(model.history[-1], {"role": "user", "text": "where were you hello"})
+        self.assertEqual(marlow_said(sent[1:]), "I was home.")
+
+    async def test_pause_after_first_token_does_not_cut_the_reply(self):
+        sent = []
+        call = suspect.Call(collect(sent), PausingModel(), suspect.Memory(":memory:"), "p")
+        with mock.patch.object(suspect, "MODEL_TIMEOUT_S", 0.05), self.assertNoLogs("suspect", "ERROR"):
+            await self.turn(call, "where were you")
+        self.assertEqual(marlow_said(sent), "I was home.")
+
+
+class SlowFirstTokenModel(FakeModel):
+    """The first reply's first token never comes in time; later replies are normal."""
+
+    def __init__(self):
+        super().__init__()
+        self.slow, self.history = True, []
+
+    async def perform(self, system, history):
+        self.history = history
+        if self.slow:
+            self.slow = False
+            await asyncio.sleep(10)
+        async for token in super().perform(system, history):
+            yield token
+
+
+class PausingModel(FakeModel):
+    """Pauses longer than the cap, but only after the first token."""
+
+    async def perform(self, system, history):
+        yield "I was "
+        await asyncio.sleep(0.2)
+        yield "home."
+
 
 class SlowModel(FakeModel):
     """The judge hangs once, past the timeout."""
