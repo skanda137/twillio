@@ -1,10 +1,12 @@
 """The Suspect: a phone interrogation game on Twilio ConversationRelay + Gemini.
 
 Truth and progress live in code. The model only judges evidence and performs.
-Env: GEMINI_API_KEY, TWILIO_AUTH_TOKEN, PUBLIC_HOST (e.g. abc123.ngrok-free.app)
+Env: GEMINI_API_KEY, TWILIO_AUTH_TOKEN, PUBLIC_HOST (e.g. abc123.ngrok-free.app),
+PLAYER_HASH_KEY (a long random secret; phone numbers are stored only as HMACs keyed by it)
 """
 import asyncio
 import hashlib
+import hmac
 import json
 import logging
 import os
@@ -317,16 +319,17 @@ def loggable(speech: str) -> str:
     return re.sub(r"\d(?:[\s().-]*\d){4,}", "#", speech)
 
 
-def player_id(number: str) -> str:
-    return hashlib.sha256(number.encode()).hexdigest()
+def player_id(key: bytes, number: str) -> str:
+    """A keyed hash: without the key, a stored id can't be brute-forced back to a phone number."""
+    return hmac.new(key, number.encode(), hashlib.sha256).hexdigest()
 
 
-def player_of(direction: str, caller: str, callee: str) -> str:
+def player_of(key: bytes, direction: str, caller: str, callee: str) -> str:
     """The player is the caller on inbound calls and the callee on outbound-api/outbound-dial calls."""
-    return player_id(caller if direction == "inbound" else callee)
+    return player_id(key, caller if direction == "inbound" else callee)
 
 
-def create_app(llm, memory: Memory, validator: RequestValidator, host: str) -> web.Application:
+def create_app(llm, memory: Memory, validator: RequestValidator, host: str, player_key: bytes) -> web.Application:
     def require_signature(request: web.Request, url: str, params: dict) -> None:
         if not validator.validate(url, params, request.headers.get("X-Twilio-Signature", "")):
             log.warning("bad signature for %s", url)
@@ -336,7 +339,7 @@ def create_app(llm, memory: Memory, validator: RequestValidator, host: str) -> w
         params = dict(await request.post())
         require_signature(request, f"https://{host}/twiml", params)
         log.info("twiml Direction=%s", params["Direction"])
-        player = player_of(params["Direction"], params["From"], params["To"])
+        player = player_of(player_key, params["Direction"], params["From"], params["To"])
         body = (f"<Response><Connect><ConversationRelay url={quoteattr(f'wss://{host}/ws')} "
                 f"welcomeGreeting={quoteattr(greeting(bool(memory.caught(player))))} interruptible=\"any\" "
                 f"ttsProvider=\"{MARLOW_TTS[0]}\" voice=\"{MARLOW_TTS[1]}\">"
@@ -356,7 +359,7 @@ def create_app(llm, memory: Memory, validator: RequestValidator, host: str) -> w
             kind = data["type"]
             if kind == "setup":
                 log.info("setup direction=%s", data["direction"])
-                player = player_of(data["direction"], data["from"], data["to"])
+                player = player_of(player_key, data["direction"], data["from"], data["to"])
                 if not memory.register_call(player):
                     await socket.send_json({"type": "end"})
                     continue
@@ -372,7 +375,7 @@ def create_app(llm, memory: Memory, validator: RequestValidator, host: str) -> w
             elif kind == "interrupt":
                 call.on_interrupt(data["utteranceUntilInterrupt"])
             elif kind == "error":
-                log.error("relay error: %s", data["description"])
+                log.error("relay error: %s", loggable(data["description"]))
         if call:
             await call.cancel_reply("hangup")
         return socket
@@ -389,6 +392,7 @@ def main() -> None:
         Memory(DB_PATH),
         RequestValidator(os.environ["TWILIO_AUTH_TOKEN"]),
         os.environ["PUBLIC_HOST"],
+        os.environ["PLAYER_HASH_KEY"].encode(),
     )
     web.run_app(app, port=PORT)
 

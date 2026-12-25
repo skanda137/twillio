@@ -9,6 +9,8 @@ from twilio.request_validator import RequestValidator
 
 import suspect
 
+KEY = b"test-player-key"
+
 
 class FakeModel:
     def __init__(self, judge_delay=0.0):
@@ -35,7 +37,7 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
         self.validator = RequestValidator("test-token")
         self.memory = suspect.Memory(":memory:")
         self.model = FakeModel()
-        app = suspect.create_app(self.model, self.memory, self.validator, "host")
+        app = suspect.create_app(self.model, self.memory, self.validator, "host", KEY)
         self.client = TestClient(TestServer(app))
         await self.client.start_server()
         self.addAsyncCleanup(self.client.close)
@@ -43,9 +45,9 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
     def signed(self, url, params):
         return {"X-Twilio-Signature": self.validator.compute_signature(url, params)}
 
-    async def call(self, speeches):
+    async def call(self, speeches, direction="outbound-api"):
         socket = await self.client.ws_connect("/ws", headers=self.signed("wss://host/ws", {}))
-        await socket.send_json({"type": "setup", "direction": "outbound-api", "from": "+1", "to": "+2"})
+        await socket.send_json({"type": "setup", "direction": direction, "from": "+1", "to": "+2"})
         for speech in speeches:
             await socket.send_json({"type": "prompt", "voicePrompt": speech, "last": True})
             while not is_marlow_end(await socket.receive_json(timeout=2)):
@@ -71,14 +73,14 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((language.getAttribute("ttsProvider"), language.getAttribute("voice")), suspect.SERGEANT_TTS)
 
     async def test_returning_caller_is_recognised(self):
-        self.memory.save(suspect.player_id("+2"), ["keycard"])  # outbound: the callee is the player
+        self.memory.save(suspect.player_id(KEY, "+2"), ["keycard"])  # outbound: the callee is the player
         relay = await self.twiml_relay({"Direction": "outbound-api", "From": "+1", "To": "+2"})
         self.assertEqual(relay.getAttribute("welcomeGreeting"), suspect.GREETING_AGAIN)
         relay = await self.twiml_relay({"Direction": "inbound", "From": "+1", "To": "+2"})
         self.assertEqual(relay.getAttribute("welcomeGreeting"), suspect.GREETING)  # inbound: the caller +1 is new
 
     async def test_progress_survives_calls_and_unlocks_confession(self):
-        player = suspect.player_id("+2")  # outbound: the callee is the player
+        player = suspect.player_id(KEY, "+2")  # outbound: the callee is the player
         await self.call(["keycard"])
         self.assertEqual(self.memory.caught(player), ["keycard"])
         self.assertNotIn(suspect.CONFESSION, self.model.system)
@@ -87,6 +89,16 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
         for _, excuse, _ in suspect.CLUES.values():
             self.assertNotIn(excuse, self.model.system)
         self.assertNotIn(suspect.COVER_STORY, self.model.system)
+
+    async def test_twiml_and_relay_derive_the_same_player(self):
+        for direction, number in (("inbound", "+1"), ("outbound-api", "+2")):
+            with mock.patch.object(self.memory, "caught", wraps=self.memory.caught) as caught, \
+                    mock.patch.object(self.memory, "register_call", wraps=self.memory.register_call) as registered:
+                await self.twiml_relay({"Direction": direction, "From": "+1", "To": "+2"})
+                await self.call(["hello"], direction)
+            seen = {c.args[0] for c in caught.call_args_list + registered.call_args_list}
+            self.assertEqual(seen, {suspect.player_id(KEY, number)}, direction)
+        self.assertNotEqual(suspect.player_id(KEY, "+1"), suspect.player_id(b"another-key", "+1"))
 
 
 class CallTest(unittest.IsolatedAsyncioTestCase):
