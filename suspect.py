@@ -25,7 +25,9 @@ MODEL = "gemini-3.1-flash-lite"
 MODEL_TIMEOUT_S = 3  # cap on the judge call and on the wait for a reply's first token
 DB_PATH = "suspect.db"
 PORT = 8080
+MAX_CALL_SECONDS = 240
 MAX_CALLS_PER_DAY = 5
+MAX_CALLS_PER_DAY_ALL = 1000
 MAX_TURNS_PER_CALL = 30
 UNSPOKEN = str.maketrans("", "", "*_#`~")  # markdown symbols TTS would read aloud
 log = logging.getLogger("suspect")
@@ -102,15 +104,29 @@ class Memory:
         self.db = sqlite3.connect(path)
         self.db.execute("CREATE TABLE IF NOT EXISTS players (id TEXT PRIMARY KEY, caught TEXT NOT NULL)")
         self.db.execute("CREATE TABLE IF NOT EXISTS calls (id TEXT NOT NULL, at REAL NOT NULL)")
+        if "sid" not in {row[1] for row in self.db.execute("PRAGMA table_info(calls)")}:
+            self.db.execute("ALTER TABLE calls ADD COLUMN sid TEXT")
+        self.db.execute("CREATE UNIQUE INDEX IF NOT EXISTS calls_sid ON calls(sid)")
 
-    def register_call(self, player: str) -> bool:
-        since = time.time() - 86400
-        count = self.db.execute("SELECT COUNT(*) FROM calls WHERE id=? AND at>?", (player, since)).fetchone()[0]
-        if count >= MAX_CALLS_PER_DAY:
-            return False
+    def register_call(self, player: str, sid: str) -> bool:
+        now = time.time()
+        # Check both quotas and reserve the slot in one SQLite statement.
         with self.db:
-            self.db.execute("INSERT INTO calls VALUES (?, ?)", (player, time.time()))
-        return True
+            result = self.db.execute(
+                """INSERT INTO calls (id, at, sid)
+                   SELECT :player, :now, :sid
+                   WHERE (SELECT COUNT(*) FROM calls WHERE at > :since) < :total
+                     AND (SELECT COUNT(*) FROM calls WHERE id = :player AND at > :since) < :personal
+                   ON CONFLICT(sid) DO NOTHING""",
+                dict(player=player, sid=sid, now=now, since=now - 86400,
+                     total=MAX_CALLS_PER_DAY_ALL, personal=MAX_CALLS_PER_DAY),
+            )
+            if result.rowcount:
+                return True
+            # A signed webhook may be retried after its first response was lost.
+            return self.db.execute(
+                "SELECT 1 FROM calls WHERE sid=? AND id=? AND at>?", (sid, player, now - 86400)
+            ).fetchone() is not None
 
     def caught(self, player: str) -> list[str]:
         row = self.db.execute("SELECT caught FROM players WHERE id=?", (player,)).fetchone()
@@ -148,7 +164,8 @@ def nudge_line(caught: list[str]) -> str:
 
 
 def closing_line(questions: int) -> str:
-    return f"Sergeant Hale. That's a full confession. Case closed in {questions} questions, detective."
+    unit = "question" if questions == 1 else "questions"
+    return f"Sergeant Hale. That's a full confession. Case closed in {questions} {unit}, detective."
 
 
 def system_prompt(caught: list[str], returning: bool) -> str:
@@ -204,8 +221,8 @@ class Call:
         self.unjudged.append(speech)
         try:
             await self.play_turn()
-        except Exception:
-            log.error("turn failed, asked caller to repeat", exc_info=True)
+        except Exception as error:
+            log.error("turn failed, asked caller to repeat (%s)", type(error).__name__)
             await self.send({"type": "text", "token": BAD_LINE, "last": True})
 
     async def play_turn(self) -> None:
@@ -229,7 +246,8 @@ class Call:
             solved = len(self.caught) + len(new) == len(CLUES)
             if new:
                 self.caught += new
-                self.memory.save(self.player, self.caught)
+                # A dropped or timed-out confession must be retryable on the next call.
+                self.memory.save(self.player, self.caught[:-1] if solved else self.caught)
                 self.stalled = 0
                 self.lead = closing_line(self.turns) if solved else lead_line(self.caught, first=False)
                 self.lead_sent = False
@@ -248,16 +266,20 @@ class Call:
             said = {"role": "model", "text": ""}
             while (token := await draft.get()) is not None:
                 token = token.translate(UNSPOKEN)
-                if not token:
+                if not token or (not said["text"] and not token.strip()):
                     continue
                 if not said["text"]:
                     log.info("first_token_ms=%d", (time.monotonic() - started) * 1000)
                     self.history.append(said)
                 said["text"] += token
                 await self.send({"type": "text", "token": token, "last": False})
+            if not said["text"]:
+                raise ValueError("empty model reply")
             await self.send({"type": "text", "token": "", "last": True})
             if self.lead:  # its own reply after Marlow's, in the sergeant's voice; never in Marlow's history
                 await self.send({"type": "text", "token": self.lead, "last": True, "lang": SERGEANT_LANG})
+                if solved:
+                    self.memory.save(self.player, self.caught)
                 self.lead_sent = True
                 log.info("sergeant sent: %s", self.lead)
 
@@ -311,11 +333,12 @@ class Call:
     @staticmethod
     def report(task: asyncio.Task) -> None:
         if not task.cancelled() and task.exception():
-            log.error("reply failed", exc_info=task.exception())
+            log.error("reply failed (%s)", type(task.exception()).__name__)
 
 
 def loggable(speech: str) -> str:
-    """Hide runs of 5+ digits, spaced or punctuated, so no spoken phone number reaches the log."""
+    """Remove addresses, long identifiers and runs of five or more digits."""
+    speech = re.sub(r"(?i)\b(?:https?|wss?)://\S+|(?:[\w-]+\.)+[a-z]{2,}\b|[\w-]{26,}", "#", speech)
     return re.sub(r"\d(?:[\s().-]*\d){4,}", "#", speech)
 
 
@@ -332,7 +355,7 @@ def player_of(key: bytes, direction: str, caller: str, callee: str) -> str:
 def create_app(llm, memory: Memory, validator: RequestValidator, host: str, player_key: bytes) -> web.Application:
     def require_signature(request: web.Request, url: str, params: dict) -> None:
         if not validator.validate(url, params, request.headers.get("X-Twilio-Signature", "")):
-            log.warning("bad signature for %s", url)
+            log.warning("bad signature")
             raise web.HTTPForbidden()
 
     async def twiml(request: web.Request) -> web.Response:
@@ -340,6 +363,9 @@ def create_app(llm, memory: Memory, validator: RequestValidator, host: str, play
         require_signature(request, f"https://{host}/twiml", params)
         log.info("twiml Direction=%s", params["Direction"])
         player = player_of(player_key, params["Direction"], params["From"], params["To"])
+        if not memory.register_call(player, params["CallSid"]):
+            verb = "Reject" if params["Direction"] == "inbound" else "Hangup"
+            return web.Response(text=f"<Response><{verb}/></Response>", content_type="text/xml")
         body = (f"<Response><Connect><ConversationRelay url={quoteattr(f'wss://{host}/ws')} "
                 f"welcomeGreeting={quoteattr(greeting(bool(memory.caught(player))))} interruptible=\"any\" "
                 f"ttsProvider=\"{MARLOW_TTS[0]}\" voice=\"{MARLOW_TTS[1]}\">"
@@ -352,32 +378,55 @@ def create_app(llm, memory: Memory, validator: RequestValidator, host: str, play
         socket = web.WebSocketResponse()
         await socket.prepare(request)
         call, heard = None, ""
-        async for message in socket:
-            if message.type != WSMsgType.TEXT:
-                continue
-            data = json.loads(message.data)
-            kind = data["type"]
-            if kind == "setup":
-                log.info("setup direction=%s", data["direction"])
-                player = player_of(player_key, data["direction"], data["from"], data["to"])
-                if not memory.register_call(player):
-                    await socket.send_json({"type": "end"})
-                    continue
-                call = Call(socket.send_json, llm, memory, player)
-            elif call is None:
-                continue
-            elif kind == "prompt":
-                log.info("prompt last=%s voicePrompt=%r", data["last"], loggable(data["voicePrompt"]))
-                heard += data["voicePrompt"]
-                if data["last"]:
-                    await call.on_prompt(heard)
-                    heard = ""
-            elif kind == "interrupt":
-                call.on_interrupt(data["utteranceUntilInterrupt"])
-            elif kind == "error":
-                log.error("relay error: %s", loggable(data["description"]))
-        if call:
-            await call.cancel_reply("hangup")
+        deadline = asyncio.timeout(None)
+        try:
+            async with deadline:
+                async for message in socket:
+                    if message.type != WSMsgType.TEXT:
+                        continue
+                    try:
+                        data = json.loads(message.data)
+                        kind = data["type"]
+                        fields = {
+                            "setup": ("direction", "from", "to"),
+                            "prompt": ("voicePrompt",),
+                            "interrupt": ("utteranceUntilInterrupt",),
+                            "error": ("description",),
+                        }
+                        if not isinstance(kind, str) or any(
+                            not isinstance(data[field], str) for field in fields.get(kind, ())
+                        ):
+                            raise ValueError
+                        if kind == "prompt" and not isinstance(data["last"], bool):
+                            raise ValueError
+                    except (ValueError, KeyError, TypeError):
+                        log.warning("malformed relay message")
+                        await socket.close(code=1007)
+                        break
+                    if kind == "setup" and call is None:
+                        log.info("setup direction=%s", data["direction"])
+                        player = player_of(player_key, data["direction"], data["from"], data["to"])
+                        deadline.reschedule(asyncio.get_running_loop().time() + MAX_CALL_SECONDS)
+                        call = Call(socket.send_json, llm, memory, player)
+                    elif call is None:
+                        continue
+                    elif kind == "prompt":
+                        log.info("prompt last=%s voicePrompt=%r", data["last"], loggable(data["voicePrompt"]))
+                        heard += data["voicePrompt"]
+                        if data["last"]:
+                            await call.on_prompt(heard)
+                            heard = ""
+                    elif kind == "interrupt":
+                        call.on_interrupt(data["utteranceUntilInterrupt"])
+                    elif kind == "error":
+                        log.error("relay error: %s", loggable(data["description"]))
+        except TimeoutError:
+            if not deadline.expired():
+                raise
+            await socket.send_json({"type": "end"})
+        finally:
+            if call:
+                await call.cancel_reply("relay closed")
         return socket
 
     app = web.Application()
@@ -386,7 +435,8 @@ def create_app(llm, memory: Memory, validator: RequestValidator, host: str, play
 
 
 def main() -> None:
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
+    logging.basicConfig(level=logging.WARNING, format="%(asctime)s %(message)s")
+    log.setLevel(logging.INFO)
     app = create_app(
         Gemini(os.environ["GEMINI_API_KEY"]),
         Memory(DB_PATH),
@@ -394,7 +444,7 @@ def main() -> None:
         os.environ["PUBLIC_HOST"],
         os.environ["PLAYER_HASH_KEY"].encode(),
     )
-    web.run_app(app, port=PORT)
+    web.run_app(app, port=PORT, print=None, access_log=None)
 
 
 if __name__ == "__main__":
