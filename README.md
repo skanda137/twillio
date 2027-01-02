@@ -45,7 +45,7 @@ The model never decides the plot. Code does.
 
 Expose port 8080 over HTTPS, for example with ngrok, and set `PUBLIC_HOST` to that host. Then point a Twilio number's voice webhook at `POST https://PUBLIC_HOST/twiml`, or place an outbound call with that URL.
 
-`.env` needs `GEMINI_API_KEY`, `TWILIO_AUTH_TOKEN` (the account Auth Token, used to verify signatures) and `PUBLIC_HOST`.
+`.env` needs `GEMINI_API_KEY`, `TWILIO_AUTH_TOKEN` (the account Auth Token, used to verify signatures), `PUBLIC_HOST` and `PLAYER_HASH_KEY` (a long random secret; phone numbers are stored only as hashes keyed by it).
 
 ## License
 
